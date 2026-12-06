@@ -3,7 +3,8 @@
 My production setup for [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) on one
 NVIDIA DGX Spark (GB10): SGLang's Qwen4 day-0 image with RadixArk's
 [DFlash2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), 262K context, 4 concurrent users, thinking, tool
-calls and images, with prefix caching so agent turns reuse their history. No patches, no custom build: a pinned stock image, two downloads and one launch script.
+calls and images, with prefix caching so agent turns reuse their history. No custom build: a pinned stock image, two downloads
+and one launch script (which applies one one-line SGLang fix at start; see [Agent use](#agent-use)).
 Two profiles: `lossless` (RadixArk's checkpoint as published) and `fast` (I convert its BF16 dense layers to MXFP8;
 +10–16% decode, same scores on my eval). I run `fast` in production.
 
@@ -173,7 +174,7 @@ python3 scripts/canary.py      # thinking on/off, tool call, image, ~66K-token p
 ```
 
 Settings are env vars: `PROFILE` (`lossless` or `fast`), `HOST`, `PORT`, `SERVED_NAME`, `CONTEXT_LENGTH`, `MAX_RUNNING`, `MEM_FRACTION`, `DRAFT_BLOCK`,
-`MAMBA_TRACK`, `MODELS_DIR`, `IMAGE`, `RESTART_POLICY`. `DRY_RUN=1 ./start.sh` prints the full docker command. I run it on port 8001 behind
+`MAMBA_TRACK`, `CACHE_LEVEL`, `SLEEP_ON_IDLE`, `STRICT_THINKING`, `IMAGE_FIX`, `MODELS_DIR`, `IMAGE`, `RESTART_POLICY`. `DRY_RUN=1 ./start.sh` prints the full docker command. I run it on port 8001 behind
 my own small OpenAI-compatible proxy that holds the API key. The server itself has **no API key**, so keep `HOST` on
 localhost, a LAN or a VPN you trust.
 
@@ -189,6 +190,41 @@ Thinking is on by default. Turn it off per request with `"chat_template_kwargs":
 Qwen4's template supports `reasoning_effort` `xhigh`, `high`, `low` and `off`; this SGLang build maps `medium` to `high`, so
 clients that send `medium` still work. Model-card sampling: thinking `temperature 1.0, top_p 0.95, top_k 20`.
 
+**Thinking budget.** `start.sh` adds `--enable-strict-thinking` (`STRICT_THINKING=1`, the default). Then a per-request cap
+works: `"custom_params": {"thinking_budget": 8192}`. When the budget runs out, the server closes the thinking block and the
+model answers. Without the flag this SGLang build ignores the budget: a request with a 1,024-token budget on a
+"list every prime below 1500" prompt thought for 9,919 tokens; with it, 1,025. Requests without a budget are not capped,
+so set one in your client or proxy. Decode speed was the same within noise.
+
+## Agent use
+
+What I changed after running my coding agent against it for a day:
+
+- **Images in agent chats (fixed in `start.sh`).** This SGLang build also treats the literal text `<image>` as an image
+  placeholder. Once a conversation contains `<image>` anywhere (an SVG, HTML, docs), the next request with a real image has
+  more placeholders than images and fails with HTTP 400. [`scripts/sglang_image_fix.py`](scripts/sglang_image_fix.py) runs
+  in the container before the server and removes that alias (`IMAGE_FIX=1`, the default; real images use Qwen's vision
+  tokens and are unaffected). [`scripts/imgtest.py`](scripts/imgtest.py) checks it: a 7-turn agent chat ending in an
+  800×800 screenshot, with and without `<image>` in the history. My proxy also escapes Qwen's vision special tokens
+  (`<|vision_start|>`, `<|image_pad|>`, ...) when they show up as plain text, so a chat about the tokenizer cannot break it.
+- **Don't run agents at temperature 0.** I ran 5 small agent tasks with fake tools that tempt repetition (a test that can
+  never pass, a server that is down, a grep that finds nothing, two HTML-preview tasks), up to 30 steps each:
+
+  | Sampling | Looped | Longest run of identical tool calls |
+  | --- | ---: | ---: |
+  | thinking off, temperature 0 | 7/20 | 14 |
+  | thinking off, temperature 0.7, top_p 0.8 | 8/20 | 1 |
+  | thinking off, 0.7 + presence_penalty 1.5 | 4/10 | 15 |
+  | thinking on, temperature 0.6, top_p 0.95 | 3/10 | 1 |
+  | thinking on, 0.6 + 8K thinking budget | 1/10 | – |
+
+  "Looped" counts both hitting the 30-step cap and 4+ identical calls in a row. Greedy decoding gets stuck repeating the
+  exact same call; at 0.7 the model still retries, but varies what it tries. Thinking on with a budget was best, and also
+  faster per task (32 s vs 53 s) because no turn could think for minutes. My proxy fills in thinking-off
+  `temperature 0.7, top_p 0.8, top_k 20` and an 8,192-token thinking budget when a client sends none.
+- **Add a step or repeat limit in the client.** On a task that cannot succeed (the test that needs a server that is not
+  there), the model never gives up by itself.
+
 ## Notes and gotchas
 
 - Idle, the SGLang scheduler busy-polls one CPU core (~100%). `SLEEP_ON_IDLE=1` adds `--sleep-on-idle` and drops that to
@@ -202,7 +238,7 @@ clients that send `medium` still work. Model-card sampling: thinking `temperatur
   smaller KV pool (1.58M vs 3.62M tokens; still enough for 4 x 262K).
 - TensorFold, the engine behind my Flash-Next numbers, does not serve Qwen4-35B-A3B's shapes on CUDA yet
   ([ashhart/TensorFold#6281](https://github.com/ashhart/TensorFold/issues/6281)).
-- Speed and function checks only. I ran no accuracy evals; see RadixArk's model card for theirs.
+- My quality checks are small (the MXFP8 vs BF16 eval above and the agent loop test); see RadixArk's model card for full evals.
 
 ## Credits
 

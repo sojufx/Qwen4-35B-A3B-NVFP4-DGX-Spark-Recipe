@@ -3,6 +3,7 @@
 # This is the exact flag set I run in production. All settings can be overridden with env vars.
 set -euo pipefail
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 MODELS_DIR=${MODELS_DIR:-$HOME/qwen4}
 # PROFILE=lossless (default): RadixArk's checkpoint as published. PROFILE=fast: the same checkpoint with the BF16 dense
 # projections converted to MXFP8 by scripts/mx8_convert.py (lossy; see README).
@@ -30,6 +31,10 @@ MAMBA_TRACK=${MAMBA_TRACK:-1024}
 CACHE_LEVEL=${CACHE_LEVEL:-3}
 # 1 = scheduler sleeps when idle (~1 CPU core -> ~2%), but cost me ~4% single-user decode. Off by default.
 SLEEP_ON_IDLE=${SLEEP_ON_IDLE:-0}
+# 1 = enforce a per-request thinking budget ("custom_params": {"thinking_budget": N}); without it SGLang ignores the budget.
+STRICT_THINKING=${STRICT_THINKING:-1}
+# 1 = before start, drop SGLang's legacy "<image>" text alias, which breaks image turns in agent chats (scripts/sglang_image_fix.py).
+IMAGE_FIX=${IMAGE_FIX:-1}
 RESTART_POLICY=${RESTART_POLICY:-unless-stopped}
 CACHE_DIR=${CACHE_DIR:-$MODELS_DIR/cache-sglang}
 
@@ -62,14 +67,20 @@ args=(
   --mamba-ssm-dtype bfloat16
 )
 [[ $SLEEP_ON_IDLE == 1 ]] && args+=(--sleep-on-idle)
+[[ $STRICT_THINKING == 1 ]] && args+=(--enable-strict-thinking)
 # The converted checkpoint mixes NVFP4 experts with MXFP8 dense layers; keep the BF16 drafter unquantized.
 [[ $PROFILE == fast ]] && args+=(--quantization modelopt_mixed --speculative-draft-model-quantization unquant)
 
 cmd=(docker run -d --name "$NAME" --restart "$RESTART_POLICY" --gpus all --network host --ipc host
   --ulimit memlock=-1 --ulimit stack=67108864
   -e HF_HUB_OFFLINE=1 -e TORCH_CUDA_ARCH_LIST=12.1a -e FLASHINFER_CUDA_ARCH_LIST=12.1a -e CUTE_DSL_ARCH=sm_121a
-  -v "$TARGET_DIR:/models/target:ro" -v "$DRAFT_DIR:/models/draft:ro" -v "$CACHE_DIR:/root/.cache"
-  --entrypoint python3 "$IMAGE" "${args[@]}" "$@")
+  -v "$TARGET_DIR:/models/target:ro" -v "$DRAFT_DIR:/models/draft:ro" -v "$CACHE_DIR:/root/.cache")
+if [[ $IMAGE_FIX == 1 ]]; then
+  cmd+=(-v "$SCRIPT_DIR/scripts/sglang_image_fix.py:/opt/sglang_image_fix.py:ro" --entrypoint bash "$IMAGE"
+    -c 'python3 /opt/sglang_image_fix.py && exec python3 "$@"' _ "${args[@]}" "$@")
+else
+  cmd+=(--entrypoint python3 "$IMAGE" "${args[@]}" "$@")
+fi
 
 if [[ ${DRY_RUN:-0} == 1 ]]; then
   printf '%q ' "${cmd[@]}"; echo
