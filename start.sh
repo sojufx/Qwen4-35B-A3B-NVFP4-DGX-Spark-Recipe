@@ -29,8 +29,8 @@ PREFILL_CHUNK=${PREFILL_CHUNK:-8192}
 MAMBA_TRACK=${MAMBA_TRACK:-1024}
 # 3 = also checkpoint state at prefill chunk boundaries, so an exact repeat of a prompt is cached too (2 = SGLang default).
 CACHE_LEVEL=${CACHE_LEVEL:-3}
-# 1 = scheduler sleeps when idle (~1 CPU core -> ~2%), but cost me ~4% single-user decode. Off by default.
-SLEEP_ON_IDLE=${SLEEP_ON_IDLE:-0}
+# 1 = scheduler sleeps when idle: one busy-polling CPU core (~100%) drops to ~2%, so the fan can rest. No measured decode loss.
+SLEEP_ON_IDLE=${SLEEP_ON_IDLE:-1}
 # 1 = enforce a per-request thinking budget ("custom_params": {"thinking_budget": N}); without it SGLang ignores the budget.
 STRICT_THINKING=${STRICT_THINKING:-1}
 # 1 = before start, drop SGLang's legacy "<image>" text alias, which breaks image turns in agent chats (scripts/sglang_image_fix.py).

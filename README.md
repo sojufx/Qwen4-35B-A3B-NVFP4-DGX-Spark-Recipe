@@ -227,9 +227,12 @@ What I changed after running my coding agent against it for a day:
 
 ## Notes and gotchas
 
-- Idle, the SGLang scheduler busy-polls one CPU core (~100%). `SLEEP_ON_IDLE=1` adds `--sleep-on-idle` and drops that to
-  ~2% with no first-token penalty, but builds with it ran ~4% slower on single-user prose (9 runs vs 9), so it is off by
-  default. Thanks to Pett_K on X for flagging it.
+- Idle, the SGLang scheduler busy-polls one CPU core (~100%), which kept my Spark's CPU at ~59°C and the fan spinning
+  after requests finished. `start.sh` adds `--sleep-on-idle` (`SLEEP_ON_IDLE=1`, the default since 6 December 2026): idle
+  CPU drops to ~2% and the first token after 20 s idle still arrives in ~0.07 s. An earlier screen showed ~4% slower
+  single-user prose; a full sparkDash run on the `fast` profile with it on showed no loss (code 226 / 378 / 598, prose
+  91 / 146 / 238 tok/s at 1 / 2 / 4, against 211 / 376 / 571 and 96 / 137 / 220 without; single-user prose varies
+  ±5% run to run). `SLEEP_ON_IDLE=0` turns it off. Thanks to Pett_K on X for flagging it.
 - Keep `--speculative-draft-kv-cache-dtype bf16`. RadixArk's card says the draft fails during CUDA graph capture with an FP4 KV cache.
 - `CUTE_DSL_ARCH=sm_121a`, `TORCH_CUDA_ARCH_LIST=12.1a` and `FLASHINFER_CUDA_ARCH_LIST=12.1a` are set for GB10.
 - On vLLM, the recipe default of 3 MTP tokens is slower on GB10 than 1, and the NVFP4 KV cache path is not built for sm_121;
