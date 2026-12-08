@@ -5,15 +5,21 @@ set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 MODELS_DIR=${MODELS_DIR:-$HOME/qwen4}
-# PROFILE=lossless (default): RadixArk's checkpoint as published. PROFILE=fast: the same checkpoint with the BF16 dense
-# projections converted to MXFP8 by scripts/mx8_convert.py (lossy; see README).
+# PROFILE=lossless (default): RadixArk's checkpoint as published.
+# PROFILE=fast: the BF16 dense projections converted to MXFP8 by scripts/mx8_convert.py --stage B (lossy; see README).
+# PROFILE=fastest (what I run): fast + MXFP8 output head (--stage C) + MXFP8 drafter gate/up (scripts/mx8_draft_convert.py),
+#   with patches/dflash.py mounted and my GB10 kernel-tactic file (tuning/) seeded so the MXFP8 GEMMs use fast tactics.
 PROFILE=${PROFILE:-lossless}
+DRAFT_DIR_DEFAULT=$MODELS_DIR/Qwen4-35B-A3B-Dflash2
 case $PROFILE in
   lossless) TARGET_DIR=${TARGET_DIR:-$MODELS_DIR/Qwen4-35B-A3B-NVFP4} ;;
   fast) TARGET_DIR=${TARGET_DIR:-$MODELS_DIR/Qwen4-35B-A3B-NVFP4-MXFP8} ;;
-  *) echo "PROFILE must be lossless or fast" >&2; exit 2 ;;
+  fastest)
+    TARGET_DIR=${TARGET_DIR:-$MODELS_DIR/Qwen4-35B-A3B-NVFP4-MXFP8-head}
+    DRAFT_DIR_DEFAULT=$MODELS_DIR/Qwen4-35B-A3B-Dflash2-MXFP8-gateup ;;
+  *) echo "PROFILE must be lossless, fast or fastest" >&2; exit 2 ;;
 esac
-DRAFT_DIR=${DRAFT_DIR:-$MODELS_DIR/Qwen4-35B-A3B-Dflash2}
+DRAFT_DIR=${DRAFT_DIR:-$DRAFT_DIR_DEFAULT}
 # lmsysorg/sglang Qwen4 day-0 image, linux/arm64, pinned by digest (SGLang 0.5.24.dev1+gcd1dc28).
 IMAGE=${IMAGE:-lmsysorg/sglang@sha256:ee7b5f2e97a68a122f172f26bbb6bc76f7f3e505999f302059364fd4d44eefaf}
 NAME=${NAME:-qwen4-sglang}
@@ -68,16 +74,31 @@ args=(
 )
 [[ $SLEEP_ON_IDLE == 1 ]] && args+=(--sleep-on-idle)
 [[ $STRICT_THINKING == 1 ]] && args+=(--enable-strict-thinking)
-# The converted checkpoint mixes NVFP4 experts with MXFP8 dense layers; keep the BF16 drafter unquantized.
-[[ $PROFILE == fast ]] && args+=(--quantization modelopt_mixed --speculative-draft-model-quantization unquant)
+# The converted checkpoint mixes NVFP4 experts with MXFP8 dense layers. "unquant" keeps the target's quant config off the
+# drafter; in fastest, the patched dflash.py reads the drafter's own gate/up MXFP8 manifest from its config.json.
+[[ $PROFILE != lossless ]] && args+=(--quantization modelopt_mixed --speculative-draft-model-quantization unquant)
 
 cmd=(docker run -d --name "$NAME" --restart "$RESTART_POLICY" --gpus all --network host --ipc host
   --ulimit memlock=-1 --ulimit stack=67108864
   -e HF_HUB_OFFLINE=1 -e TORCH_CUDA_ARCH_LIST=12.1a -e FLASHINFER_CUDA_ARCH_LIST=12.1a -e CUTE_DSL_ARCH=sm_121a
   -v "$TARGET_DIR:/models/target:ro" -v "$DRAFT_DIR:/models/draft:ro" -v "$CACHE_DIR:/root/.cache")
+prestart=()
 if [[ $IMAGE_FIX == 1 ]]; then
-  cmd+=(-v "$SCRIPT_DIR/scripts/sglang_image_fix.py:/opt/sglang_image_fix.py:ro" --entrypoint bash "$IMAGE"
-    -c 'python3 /opt/sglang_image_fix.py && exec python3 "$@"' _ "${args[@]}" "$@")
+  cmd+=(-v "$SCRIPT_DIR/scripts/sglang_image_fix.py:/opt/sglang_image_fix.py:ro")
+  prestart+=('python3 /opt/sglang_image_fix.py')
+fi
+if [[ $PROFILE == fastest ]]; then
+  # SGLang keys its FlashInfer tactic file by model path, quantization and parallel layout; with this script's flags on
+  # the pinned image that is the path below. Without the seed, the small-batch MXFP8 GEMMs fall back to a default tactic
+  # that is slower than BF16. Copied on every start, so a re-tune can never leave a slower file behind.
+  TACTICS=/root/.cache/sglang/flashinfer/autotune/0.7.4/sm121/99e8ce65f11a137a/rank_tp0_pp0_dp0.json
+  cmd+=(-v "$SCRIPT_DIR/patches/dflash.py:/sgl-workspace/sglang/python/sglang/srt/models/dflash.py:ro"
+    -v "$SCRIPT_DIR/tuning/flashinfer-autotune-gb10.json:/opt/tactics-seed.json:ro")
+  prestart+=("mkdir -p $(dirname $TACTICS) && cp /opt/tactics-seed.json $TACTICS")
+fi
+if (( ${#prestart[@]} )); then
+  joined=$(printf '%s && ' "${prestart[@]}")
+  cmd+=(--entrypoint bash "$IMAGE" -c "${joined}exec python3 \"\$@\"" _ "${args[@]}" "$@")
 else
   cmd+=(--entrypoint python3 "$IMAGE" "${args[@]}" "$@")
 fi

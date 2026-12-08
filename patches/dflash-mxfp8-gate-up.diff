@@ -1,0 +1,138 @@
+--- a/python/sglang/srt/models/dflash.py
++++ b/python/sglang/srt/models/dflash.py
+@@ -5,6 +5,7 @@
+ from __future__ import annotations
+ 
+ import logging
++from contextvars import ContextVar
+ from functools import cache, partial
+ from typing import Iterable, Optional, Tuple
+ 
+@@ -840,7 +841,8 @@
+ 
+ 
+ class DFlashMLP(nn.Module):
+-    def __init__(self, config, quant_config=None, prefix: str = "") -> None:
++    def __init__(self, config, quant_config=None, prefix: str = "", gate_up_quant_config=None) -> None:
++        self.tuned_gate_up = gate_up_quant_config is not None
+         super().__init__()
+         hidden_size = int(config.hidden_size)
+         intermediate_size = int(getattr(config, "intermediate_size", 0))
+@@ -853,7 +855,7 @@
+             hidden_size,
+             [intermediate_size] * 2,
+             bias=False,
+-            quant_config=quant_config,
++            quant_config=gate_up_quant_config if gate_up_quant_config is not None else quant_config,
+             prefix="gate_up_proj" if not prefix else f"{prefix}.gate_up_proj",
+         )
+         self.down_proj = RowParallelLinear(
+@@ -893,6 +895,12 @@
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
+         if self.gate_up_on_hipblaslt and x.shape[0] in _GFX950_HIPBLASLT_ROWS:
+             gate_up = F.linear(x, self.gate_up_proj.weight)
++        elif self.tuned_gate_up:
++            marker = _tuned_drafter_gate.set(True)
++            try:
++                gate_up, _ = self.gate_up_proj(x)
++            finally:
++                _tuned_drafter_gate.reset(marker)
+         else:
+             gate_up, _ = self.gate_up_proj(x)
+         x = self.act_fn(gate_up)
+@@ -1055,6 +1063,7 @@
+         mlp_conv: Optional[DFlashGroupedConv] = None,
+         quant_config=None,
+         prefix: str = "",
++        gate_up_quant_config=None,
+     ) -> None:
+         super().__init__()
+         hidden_size = int(config.hidden_size)
+@@ -1074,7 +1083,8 @@
+         self.post_feedforward_layernorm: Optional[nn.Module] = None
+         mlp_prefix = f"{prefix}.mlp" if prefix else ""
+         self.mlp = DFlashMLP(
+-            config=config, quant_config=quant_config, prefix=mlp_prefix
++            config=config, quant_config=quant_config, prefix=mlp_prefix,
++            gate_up_quant_config=gate_up_quant_config,
+         )
+ 
+         self.attention_conv = attention_conv
+@@ -1205,6 +1215,27 @@
+         self.lilicorr: Optional[nn.Module] = None
+         self.is_nemotron_35_draft = is_nemotron_35_draft_config(config)
+         self.quantizable = self.supports_quantization or self.is_nemotron_35_draft
++        gate_up_quant_config = None
++        gate_up_metadata = getattr(config, "dflash_gate_up_quantization", None)
++        if gate_up_metadata is not None:
++            from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
++
++            if quant_config is not None or type(self).__name__ != "DFlash2DraftModel" or prefix:
++                raise ValueError("DFlash gate/up MXFP8 requires an unquantized DFlash2 base")
++            expected = {
++                f"layers.{index}.mlp.{part}": {"quant_algo": "MXFP8", "group_size": 32}
++                for index in range(num_layers)
++                for part in ("gate_proj", "up_proj")
++            }
++            if gate_up_metadata != {
++                "quant_algo": "MIXED_PRECISION",
++                "quantized_layers": expected,
++                "packed_modules_mapping": {"gate_up_proj": ["gate_proj", "up_proj"]},
++            } or num_layers != 5:
++                raise ValueError("Unexpected DFlash2 MXFP8 gate/up manifest")
++            gate_up_quant_config = ModelOptMixedPrecisionConfig.from_config(gate_up_metadata)
++            if not self.quantizable:
++                _trace_mxfp8_tactics()
+         self.embed_tokens: Optional[VocabParallelEmbedding] = None
+         if self.is_nemotron_35_draft:
+             embed_prefix = f"{prefix}.embed_tokens" if prefix else "embed_tokens"
+@@ -1241,9 +1272,10 @@
+                     quant_config=quant_config,
+                     prefix=(
+                         (f"{prefix}.layers.{i}" if prefix else f"layers.{i}")
+-                        if self.quantizable
++                        if self.quantizable or gate_up_quant_config is not None
+                         else ""
+                     ),
++                    **({"gate_up_quant_config": gate_up_quant_config} if gate_up_quant_config is not None else {}),
+                 )
+                 for i in range(num_layers)
+             ]
+@@ -1894,8 +1926,37 @@
+             greedy_mask[:, None, None], F.one_hot(path_indices, top_k).float(), q_rows
+         )
+         return tokens, q_rows
++
++
++_tuned_drafter_gate = ContextVar("tuned_drafter_gate", default=False)
++
++
++def _trace_mxfp8_tactics():
++    from flashinfer.autotuner import AutoTuner
++
++    tuner = AutoTuner.get()
++    choose_one = tuner.choose_one
++    if getattr(choose_one, "_dflash_tuned_trace", False):
++        return
++    seen = set()
+ 
++    def traced(custom_op, runners, tuning_config, inputs, **kwargs):
++        runner, tactic = choose_one(custom_op, runners, tuning_config, inputs, **kwargs)
++        if custom_op == "mxfp8_gemm" and (_tuned_drafter_gate.get() or inputs[1].shape[1] == 248320):
++            capturing = torch.cuda.is_current_stream_capturing()
++            shape = (inputs[0].shape[0], inputs[1].shape[1], inputs[0].shape[1])
++            if capturing or shape[0] <= 32:
++                site = "drafter.gate_up" if _tuned_drafter_gate.get() else "target.lm_head"
++                record = (site, shape, type(runner).__name__, repr(tactic), capturing)
++                if record not in seen:
++                    seen.add(record)
++                    logger.info("TUNED_MXFP8 site=%s mnk=%s runner=%s tactic=%s capturing=%s", *record)
++        return runner, tactic
+ 
++    traced._dflash_tuned_trace = True
++    tuner.choose_one = traced
++
++
+ class DFlash2DraftModel(DFlashDraftModel):
+     """DFlash backbone + candidate selector. Reuses the DFLASH speculative worker."""
+ 

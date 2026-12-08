@@ -1,12 +1,15 @@
-# Qwen4-35B-A3B NVFP4 on One DGX Spark: 213 tok/s single, 578 tok/s at 4, with prefix caching
+# Qwen4-35B-A3B NVFP4 on One DGX Spark: 244 tok/s single, 653 tok/s at 4, with prefix caching
 
 My production setup for [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) on one
 NVIDIA DGX Spark (GB10): SGLang's Qwen4 day-0 image with RadixArk's
 [DFlash2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), 262K context, 4 concurrent users, thinking, tool
 calls and images, with prefix caching so agent turns reuse their history. No custom build: a pinned stock image, two downloads
 and one launch script (which applies one one-line SGLang fix at start; see [Agent use](#agent-use)).
-Two profiles: `lossless` (RadixArk's checkpoint as published) and `fast` (I convert its BF16 dense layers to MXFP8;
-+10–16% decode, same scores on my eval). I run `fast` in production.
+Three profiles:
+- `lossless`: RadixArk's checkpoint as published.
+- `fast`: I convert its BF16 dense layers to MXFP8 (+10–16% decode, same scores on my eval).
+- `fastest`: `fast` plus an MXFP8 output head and drafter MLP, with saved GB10 kernel tactics (another +11–15%).
+  This is what I run in production.
 
 On my Spark it decodes faster than my tuned [Qwen3.8 Flash-Next TensorFold setup](https://github.com/sojufx/sojufx-Qwen3.8-Flash-Next)
 (153 / 403 tok/s) and about 3x faster than the same checkpoint on vLLM with MTP.
@@ -14,14 +17,15 @@ On my Spark it decodes faster than my tuned [Qwen3.8 Flash-Next TensorFold setup
 ## sparkDash Decode Bench
 
 Measured with [sparkDash](https://github.com/MiaAI-Lab/sparkDash) 1.8.6 `DecodeBench` on the Spark itself (no network hop),
-5 December 2026, with the prefix cache on (this recipe). 400 output tokens per request, temperature 0, thinking off, warmed up
-first. Aggregate decode tok/s, median of three runs (min–max in brackets).
+with the prefix cache on (this recipe). 400 output tokens per request, temperature 0, thinking off, warmed up
+first. Aggregate decode tok/s, median of three runs (min–max in brackets). `fastest`: 8 December 2026, on my production
+server; `fast` and `lossless`: 5 December 2026.
 
-| Concurrent requests | Code, `fast` | Prose, `fast` | Code, `lossless` | Prose, `lossless` |
-| ---: | ---: | ---: | ---: | ---: |
-| 1 | **213.4 tok/s** (212.6–214.2) | **89.8 tok/s** (86.3–100.1) | 184.9 (181.3–185.9) | 79.5 (72.3–81.0) |
-| 2 | **382.4 tok/s** (381.8–383.3) | **142.8 tok/s** (134.8–142.8) | 303.3 (297.8–330.3) | 125.4 (120.6–129.3) |
-| 4 | **577.5 tok/s** (576.7–580.4) | **214.1 tok/s** (208.0–227.6) | 523.3 (519.3–527.5) | 194.6 (192.8–197.1) |
+| Concurrent requests | Code, `fastest` | Prose, `fastest` | Code, `fast` | Prose, `fast` | Code, `lossless` | Prose, `lossless` |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | **244.2 tok/s** (243.7–245.5) | **106.9 tok/s** (103.9–109.3) | 213.4 (212.6–214.2) | 89.8 (86.3–100.1) | 184.9 (181.3–185.9) | 79.5 (72.3–81.0) |
+| 2 | **425.1 tok/s** (410.5–429.7) | **158.5 tok/s** (156.6–163.6) | 382.4 (381.8–383.3) | 142.8 (134.8–142.8) | 303.3 (297.8–330.3) | 125.4 (120.6–129.3) |
+| 4 | **652.5 tok/s** (638.9–662.0) | **242.2 tok/s** (240.8–243.6) | 577.5 (576.7–580.4) | 214.1 (208.0–227.6) | 523.3 (519.3–527.5) | 194.6 (192.8–197.1) |
 
 Code drafts very well with DFlash2 (8-token blocks), so it runs fastest; prose is the harder case.
 
@@ -29,7 +33,8 @@ Code drafts very well with DFlash2 (8-token blocks), so it runs fastest; prose i
 
 | Setup | Code 1 / 2 / 4 | Prose 1 / 2 / 4 | TTFT 8K / 32K* |
 | --- | ---: | ---: | ---: |
-| **This recipe, `fast`: dense layers MXFP8 (5 Dec)** | **213.4 / 382.4 / 577.5** | **89.8 / 142.8 / 214.1** | 1.90 / 7.28 s |
+| **This recipe, `fastest`: + MXFP8 output head and drafter MLP, tuned tactics (8 Dec)** | **244.2 / 425.1 / 652.5** | **106.9 / 158.5 / 242.2** | 1.89 / 7.28 s |
+| This recipe, `fast`: dense layers MXFP8 (5 Dec) | 213.4 / 382.4 / 577.5 | 89.8 / 142.8 / 214.1 | 1.90 / 7.28 s |
 | This recipe, `lossless`: SGLang + DFlash2, NVFP4, prefix cache, ReplaySSM verify (4 Dec) | 181.9 / 318.7 / 531.9 | 79.4 / 125.8 / 199.2 | 1.90 / 7.23 s |
 | Same without ReplaySSM | 174.0 / 313.9 / 472.4 | 82.8 / 123.0 / 172.3 | 1.90 / 7.24 s |
 | Same, prefix cache off (my first version) | 178.7 / 309.2 / 480.7 | 80.8 / 125.1 / 181.8 | 1.89 / 7.21 s |
@@ -110,6 +115,44 @@ python3 scripts/quality_eval.py fast.json        # with PROFILE=fast running
 python3 scripts/quality_eval.py lossless.json    # with the default profile running
 ```
 
+### `fastest` profile: MXFP8 output head and drafter, with saved kernel tactics
+
+Two more BF16 weights are read on every decode step: the output head (`lm_head`, 248,320 x 2,048, 0.97 GiB, used by the
+target and shared by the DFlash2 drafter) and the drafter's MLP. `fastest` converts both:
+
+- [`scripts/mx8_convert.py --stage C`](scripts/mx8_convert.py) takes the `fast` checkpoint and converts only `lm_head`
+  to MXFP8 (-470 MiB). One shard is rewritten; the rest are hard-linked.
+- [`scripts/mx8_draft_convert.py`](scripts/mx8_draft_convert.py) converts the drafter's five MLP gate/up pairs to MXFP8.
+  The down projection, attention and everything else stay BF16. SGLang marks DFlash2 as not quantizable, so
+  [`patches/dflash.py`](patches/dflash.py) (the pinned image's file plus [this diff](patches/dflash-mxfp8-gate-up.diff))
+  loads the gate/up weights through SGLang's existing ModelOpt MXFP8 path when the drafter's `config.json` asks for it.
+  It also logs the kernel tactic picked for these GEMMs (`TUNED_MXFP8` lines).
+
+**The catch: kernel tactics.** My first try at the MXFP8 output head was 5-10% *slower* than BF16 at 1-2 users. On GB10,
+FlashInfer's CUTLASS MXFP8 GEMM has several tactics, and at small batch sizes (8-32 rows: decode with 8-token draft
+blocks) the default one is slower than BF16. SGLang's autotuner saves the tactic it picks per shape in a cache file.
+With a tactic that swaps the operands, the same GEMMs run 43-47% faster than BF16:
+
+| GEMM, M = 8 rows | BF16 | MXFP8, default tactic | MXFP8, tuned tactic |
+| --- | ---: | ---: | ---: |
+| Output head, 248,320 x 2,048 | 4,213 µs | slower than BF16 | 2,244 µs (-47%) |
+| Drafter gate/up, 12,288 x 2,048 | 205 µs | slower than BF16 | 114 µs (-44%) |
+
+[`tuning/flashinfer-autotune-gb10.json`](tuning/flashinfer-autotune-gb10.json) is my server's tactic file with those
+entries. `start.sh` copies it into SGLang's cache on every start of `fastest`, so a re-tune can never leave a slower file
+behind. It is keyed to this image (FlashInfer 0.7.4), GB10 and the flags in `start.sh`; check that it took effect with
+`docker logs qwen4-sglang 2>&1 | grep TUNED_MXFP8`: during CUDA graph capture you should see `tactic=3` or `4` for
+`target.lm_head` and `tactic=1` for `drafter.gate_up`.
+
+**Quality and speed.** In an interleaved A/B (3 rounds, fresh server each time) `fastest` was ahead at every concurrency
+in two of three rounds; the first round's server was slower (e.g. 172 code tok/s at 1 user) and I could not find why.
+The three runs on my production server since are all in the table above. Eval scores with my
+[`quality_eval.py`](scripts/quality_eval.py): `fastest` 305/488, output head alone 311, drafter alone 311, against
+307-313 for `fast` across days. All
+are within the arithmetic noise of that eval; code, tool calls and long-context recall stayed at 48/48, 60/60 and 20/20.
+DFlash2 acceptance on my fixtures was 3.58 tokens per verify step against 3.81 for `fast` (overlapping ranges). The KV
+pool is about the same (637K tokens).
+
 ### Prefix cache: why agents need it
 
 An agent resends the whole conversation every step. My first version ran with `--disable-radix-cache`, so every step re-read
@@ -138,8 +181,8 @@ mostly huge new prompts with short answers, try the vLLM launcher in [`vllm/`](v
 | --- | --- |
 | Hardware | 1x DGX Spark, GB10 (sm_121), 128 GB unified memory |
 | Engine | SGLang 0.5.24.dev1+gcd1dc28, image `lmsysorg/sglang@sha256:ee7b5f2e…4eefaf` (Qwen4 day-0, linux/arm64) |
-| Target | `RadixArk/Qwen4-35B-A3B-NVFP4`: routed experts NVFP4 W4A4, n-gram (PLE) table FP8, everything else BF16. 46.9 GB. `fast`: dense projections MXFP8 instead of BF16 |
-| Drafter | `RadixArk/Qwen4-35B-A3B-Dflash2`: 5-layer DFlash2, BF16, 0.8 GB, block 8 with block verification |
+| Target | `RadixArk/Qwen4-35B-A3B-NVFP4`: routed experts NVFP4 W4A4, n-gram (PLE) table FP8, everything else BF16. 46.9 GB. `fast`: dense projections MXFP8 instead of BF16. `fastest`: output head MXFP8 too |
+| Drafter | `RadixArk/Qwen4-35B-A3B-Dflash2`: 5-layer DFlash2, BF16, 0.8 GB, block 8 with block verification. `fastest`: MLP gate/up MXFP8 |
 | Context | 262,144 tokens, 4 concurrent requests |
 | KV cache | BF16 (target and draft) |
 | n-gram table | in RAM (`--no-ple-offload-embedding`) |
@@ -167,13 +210,25 @@ docker run --rm --user "$(id -u):$(id -g)" -v ~/qwen4:/models -v "$PWD/scripts:/
 docker rm -f qwen4-sglang; PROFILE=fast ./start.sh
 ```
 
+For `fastest` (what I run), also build the output-head checkpoint from the `fast` one (~4 GB extra; the other shards are
+hard-linked, so keep both directories on the same filesystem) and the converted drafter:
+
+```bash
+for job in "mx8_convert.py --source /models/Qwen4-35B-A3B-NVFP4-MXFP8 --output /models/Qwen4-35B-A3B-NVFP4-MXFP8-head --stage C" \
+           "mx8_draft_convert.py --source /models/Qwen4-35B-A3B-Dflash2 --output /models/Qwen4-35B-A3B-Dflash2-MXFP8-gateup"; do
+  docker run --rm --user "$(id -u):$(id -g)" -v ~/qwen4:/models -v "$PWD/scripts:/scripts:ro" --entrypoint bash \
+    lmsysorg/sglang@sha256:ee7b5f2e97a68a122f172f26bbb6bc76f7f3e505999f302059364fd4d44eefaf -c "python3 /scripts/$job"
+done
+docker rm -f qwen4-sglang; PROFILE=fastest ./start.sh
+```
+
 Ready when `curl -s http://127.0.0.1:8000/v1/models` answers. Then check everything works:
 
 ```bash
 python3 scripts/canary.py      # thinking on/off, tool call, image, ~66K-token prompt
 ```
 
-Settings are env vars: `PROFILE` (`lossless` or `fast`), `HOST`, `PORT`, `SERVED_NAME`, `CONTEXT_LENGTH`, `MAX_RUNNING`, `MEM_FRACTION`, `DRAFT_BLOCK`,
+Settings are env vars: `PROFILE` (`lossless`, `fast` or `fastest`), `HOST`, `PORT`, `SERVED_NAME`, `CONTEXT_LENGTH`, `MAX_RUNNING`, `MEM_FRACTION`, `DRAFT_BLOCK`,
 `MAMBA_TRACK`, `CACHE_LEVEL`, `SLEEP_ON_IDLE`, `STRICT_THINKING`, `IMAGE_FIX`, `MODELS_DIR`, `IMAGE`, `RESTART_POLICY`. `DRY_RUN=1 ./start.sh` prints the full docker command. I run it on port 8001 behind
 my own small OpenAI-compatible proxy that holds the API key. The server itself has **no API key**, so keep `HOST` on
 localhost, a LAN or a VPN you trust.
@@ -242,12 +297,14 @@ What I changed after running my coding agent against it for a day:
 - TensorFold, the engine behind my Flash-Next numbers, does not serve Qwen4-35B-A3B's shapes on CUDA yet
   ([ashhart/TensorFold#6281](https://github.com/ashhart/TensorFold/issues/6281)).
 - My quality checks are small (the MXFP8 vs BF16 eval above and the agent loop test); see RadixArk's model card for full evals.
+- RadixArk updated the NVFP4 repo on 7 December 2026 (MTP tensors, tokenizer, license files). The main weights did not
+  change, and this recipe does not use the MTP head.
 
 ## Credits
 
 - [Qwen](https://huggingface.co/Qwen/Qwen4-35B-A3B) for Qwen4-35B-A3B (Apache-2.0).
-- [RadixArk](https://huggingface.co/RadixArk) for the NVFP4 checkpoint and the DFlash2 drafter. The drafter's card lists no
-  license, so this repo only links to it; download it from its card.
+- [RadixArk](https://huggingface.co/RadixArk) for the NVFP4 checkpoint and the DFlash2 drafter
+  (Apache-2.0). This repo does not ship their weights; `scripts/download.sh` fetches them.
 - [SGLang](https://github.com/sgl-project/sglang) for the Qwen4 day-0 image and DFlash support, and
   [vLLM](https://github.com/vllm-project/vllm) for the alternative launcher.
 - [tonyd2wild/Qwen4-35B-A3B-DGX-Spark](https://github.com/tonyd2wild/Qwen4-35B-A3B-DGX-Spark) for the first GB10 day-0 notes:

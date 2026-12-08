@@ -91,6 +91,16 @@ def scale_key(key):
 
 
 def select(index, headers, stage, patterns):
+    if stage == "C":
+        key = "lm_head.weight"
+        require(not patterns or all(fnmatchcase(key, pattern) for pattern in patterns),
+                "Stage C only supports lm_head.weight")
+        shard = index["weight_map"][key]
+        spec = headers[shard][1][key]
+        require(spec["dtype"] == "BF16" and spec["shape"] == [248320, 2048],
+                "Expected a BF16 [248320, 2048] Qwen4 output head")
+        require(scale_key(key) not in index["weight_map"], "Output head already has a scale")
+        return {key: "lm_head"}
     categories = STAGE_A | (STAGE_B if stage == "B" else {})
     lookup = {suffix: category for category, suffixes in categories.items() for suffix in suffixes}
     selected = {}
@@ -126,6 +136,8 @@ def update_config(config, exclusions, selected, original_keys):
     retained = set()
     for pattern in config[exclusions]:
         if any(fnmatchcase(module, pattern) for module in modules):
+            if pattern in modules:
+                continue
             require(pattern.endswith("*") and pattern.count("*") == 1, f"Unsupported exclusion: {pattern}")
             retained.update(parent for parent in tensor_parents - modules if fnmatchcase(parent, pattern)
                             and not any(module.startswith(parent + ".") for module in modules))
@@ -276,6 +288,9 @@ def build(source, output, stage, patterns):
     hf_config = read_json(source / "hf_quant_config.json")
     flat, nested = main_config["quantization_config"], hf_config["quantization"]
     require(flat["quantized_layers"] == nested["quantized_layers"], "Source manifest mismatch")
+    if stage == "C":
+        require(read_json(source / "mx8-validation.json")["stage"] == "B",
+                "Stage C requires a validated stage B source")
     update_config(flat, "ignore", selected, index["weight_map"])
     update_config(nested, "exclude_modules", selected, index["weight_map"])
     flat["kv_cache_quant_algo"] = nested["kv_cache_quant_algo"]
@@ -283,7 +298,8 @@ def build(source, output, stage, patterns):
         directory = Path(work) / "checkpoint"
         directory.mkdir()
         for entry in source.iterdir():
-            if entry.name in {INDEX, "config.json", "hf_quant_config.json", ".cache"}:
+            if entry.name in {INDEX, "config.json", "hf_quant_config.json", ".cache",
+                              "mx8-validation.json", "mx8-loader-validation.json"}:
                 continue
             target = directory / entry.name
             if entry.name in changed_shards:
@@ -316,7 +332,7 @@ def main():
     parser = argparse.ArgumentParser(description="Build and validate a separate Qwen4 ModelOpt MXFP8 checkpoint on CPU")
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--stage", choices=("A", "B"), default="A")
+    parser.add_argument("--stage", choices=("A", "B", "C"), default="A")
     parser.add_argument("--allow", action="append", default=[], metavar="WEIGHT_GLOB",
                         help="Repeatable narrowing filter within the selected stage's supported weights")
     args = parser.parse_args()
