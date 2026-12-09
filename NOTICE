@@ -1,0 +1,22 @@
+Qwen4-35B-A3B-NVFP4-DGX-Spark-Recipe
+Copyright 2026 sojufx. Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository does not contain model weights.
+
+SGLang (https://github.com/sgl-project/sglang), Apache-2.0. Every file under patches/sglang/ is a modified copy of an
+SGLang source file from the pinned lmsysorg/sglang image, or a new file loaded by it. Each one says so on its first line.
+
+Parts of patches/sglang/, data/hot49152_mix.pt, data/vl3_models.pt and patches/ALSSNDR0-PATCHES.md come from
+qwen4-35b-a3b-spark by Alssndr0 (https://github.com/Alssndr0/qwen4-35b-a3b-spark, commit 94f1627), Apache-2.0.
+These are the hot-token draft vocabulary, the learned verify cutoff (VL1/VL3) and the related speculative-decoding and
+attention changes. That project's NOTICE says, in part:
+
+  The files under files/sglang/ are either modified copies of SGLang source files from that image or new files loaded by
+  it; each carries a notice on its first line, and PATCHES.md describes the changes.
+  files/data/hot49152_mix.pt (a list of token ids) was built from token frequencies of model replies in coding-agent
+  traces, open-source Python libraries and Rust sources. files/data/vl3_models.pt holds the weights of a small predictor
+  fitted on features of the drafter's own outputs. Neither contains text.
+  This project is not affiliated with Qwen, RadixArk, the SGLang project or sparkDash.
+
+The Marlin MoE kernel (patches/sglang/.../marlin_moe/moe_wna16_marlin_verify.cuh) derives from IST-DASLab/marlin and
+Neural Magic's modifications, Apache-2.0, as noted in its header.

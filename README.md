@@ -1,14 +1,16 @@
-# Qwen4-35B-A3B NVFP4 on One DGX Spark: 244 tok/s single, 653 tok/s at 4, with prefix caching
+# Qwen4-35B-A3B NVFP4 on One DGX Spark: 259 tok/s single, 685 tok/s at 4, with prefix caching
 
 My production setup for [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) on one
 NVIDIA DGX Spark (GB10): SGLang's Qwen4 day-0 image with RadixArk's
 [DFlash2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), 262K context, 4 concurrent users, thinking, tool
 calls and images, with prefix caching so agent turns reuse their history. No custom build: a pinned stock image, two downloads
-and one launch script (which applies one one-line SGLang fix at start; see [Agent use](#agent-use)).
+and one launch script (which applies one one-line SGLang fix at start; see [Agent use](#agent-use)). `fastest` also
+mounts a few patched SGLang files from [`patches/sglang/`](patches/sglang) into the stock image.
 Three profiles:
 - `lossless`: RadixArk's checkpoint as published.
 - `fast`: I convert its BF16 dense layers to MXFP8 (+10–16% decode, same scores on my eval).
-- `fastest`: `fast` plus an MXFP8 output head and drafter MLP, with saved GB10 kernel tactics (another +11–15%).
+- `fastest`: `fast` plus an MXFP8 output head and drafter MLP, with saved GB10 kernel tactics, plus a smaller draft
+  vocabulary, a learned verify cutoff and two GB10 kernel tiles (+14–21% code, +15–33% prose over `fast`).
   This is what I run in production.
 
 On my Spark it decodes faster than my tuned [Qwen3.8 Flash-Next TensorFold setup](https://github.com/sojufx/sojufx-Qwen3.8-Flash-Next)
@@ -18,14 +20,14 @@ On my Spark it decodes faster than my tuned [Qwen3.8 Flash-Next TensorFold setup
 
 Measured with [sparkDash](https://github.com/MiaAI-Lab/sparkDash) 1.8.6 `DecodeBench` on the Spark itself (no network hop),
 with the prefix cache on (this recipe). 400 output tokens per request, temperature 0, thinking off, warmed up
-first. Aggregate decode tok/s, median of three runs (min–max in brackets). `fastest`: 8 December 2026, on my production
+first. Aggregate decode tok/s, median of three runs (min–max in brackets). `fastest`: 9 December 2026, on my production
 server; `fast` and `lossless`: 5 December 2026.
 
 | Concurrent requests | Code, `fastest` | Prose, `fastest` | Code, `fast` | Prose, `fast` | Code, `lossless` | Prose, `lossless` |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | **244.2 tok/s** (243.7–245.5) | **106.9 tok/s** (103.9–109.3) | 213.4 (212.6–214.2) | 89.8 (86.3–100.1) | 184.9 (181.3–185.9) | 79.5 (72.3–81.0) |
-| 2 | **425.1 tok/s** (410.5–429.7) | **158.5 tok/s** (156.6–163.6) | 382.4 (381.8–383.3) | 142.8 (134.8–142.8) | 303.3 (297.8–330.3) | 125.4 (120.6–129.3) |
-| 4 | **652.5 tok/s** (638.9–662.0) | **242.2 tok/s** (240.8–243.6) | 577.5 (576.7–580.4) | 214.1 (208.0–227.6) | 523.3 (519.3–527.5) | 194.6 (192.8–197.1) |
+| 1 | **259.1 tok/s** (255.8–260.2) | **119.6 tok/s** (105.7–122.8) | 213.4 (212.6–214.2) | 89.8 (86.3–100.1) | 184.9 (181.3–185.9) | 79.5 (72.3–81.0) |
+| 2 | **434.3 tok/s** (421.3–443.7) | **177.3 tok/s** (170.6–177.3) | 382.4 (381.8–383.3) | 142.8 (134.8–142.8) | 303.3 (297.8–330.3) | 125.4 (120.6–129.3) |
+| 4 | **684.7 tok/s** (680.9–700.8) | **246.8 tok/s** (242.6–248.9) | 577.5 (576.7–580.4) | 214.1 (208.0–227.6) | 523.3 (519.3–527.5) | 194.6 (192.8–197.1) |
 
 Code drafts very well with DFlash2 (8-token blocks), so it runs fastest; prose is the harder case.
 
@@ -33,7 +35,8 @@ Code drafts very well with DFlash2 (8-token blocks), so it runs fastest; prose i
 
 | Setup | Code 1 / 2 / 4 | Prose 1 / 2 / 4 | TTFT 8K / 32K* |
 | --- | ---: | ---: | ---: |
-| **This recipe, `fastest`: + MXFP8 output head and drafter MLP, tuned tactics (8 Dec)** | **244.2 / 425.1 / 652.5** | **106.9 / 158.5 / 242.2** | 1.89 / 7.28 s |
+| **This recipe, `fastest`: + hot-token drafter, learned verify cutoff, HC and Marlin tiles (9 Dec)** | **259.1 / 434.3 / 684.7** | **119.6 / 177.3 / 246.8** | 1.88 / 7.27 s |
+| This recipe, `fastest` as of 8 Dec: + MXFP8 output head and drafter MLP, tuned tactics | 244.2 / 425.1 / 652.5 | 106.9 / 158.5 / 242.2 | 1.89 / 7.28 s |
 | This recipe, `fast`: dense layers MXFP8 (5 Dec) | 213.4 / 382.4 / 577.5 | 89.8 / 142.8 / 214.1 | 1.90 / 7.28 s |
 | This recipe, `lossless`: SGLang + DFlash2, NVFP4, prefix cache, ReplaySSM verify (4 Dec) | 181.9 / 318.7 / 531.9 | 79.4 / 125.8 / 199.2 | 1.90 / 7.23 s |
 | Same without ReplaySSM | 174.0 / 313.9 / 472.4 | 82.8 / 123.0 / 172.3 | 1.90 / 7.24 s |
@@ -124,7 +127,7 @@ target and shared by the DFlash2 drafter) and the drafter's MLP. `fastest` conve
   to MXFP8 (-470 MiB). One shard is rewritten; the rest are hard-linked.
 - [`scripts/mx8_draft_convert.py`](scripts/mx8_draft_convert.py) converts the drafter's five MLP gate/up pairs to MXFP8.
   The down projection, attention and everything else stay BF16. SGLang marks DFlash2 as not quantizable, so
-  [`patches/dflash.py`](patches/dflash.py) (the pinned image's file plus [this diff](patches/dflash-mxfp8-gate-up.diff))
+  [`dflash.py`](patches/sglang/python/sglang/srt/models/dflash.py) (the pinned image's file, patched)
   loads the gate/up weights through SGLang's existing ModelOpt MXFP8 path when the drafter's `config.json` asks for it.
   It also logs the kernel tactic picked for these GEMMs (`TUNED_MXFP8` lines).
 
@@ -152,6 +155,41 @@ The three runs on my production server since are all in the table above. Eval sc
 are within the arithmetic noise of that eval; code, tool calls and long-context recall stayed at 48/48, 60/60 and 20/20.
 DFlash2 acceptance on my fixtures was 3.58 tokens per verify step against 3.81 for `fast` (overlapping ranges). The KV
 pool is about the same (637K tokens).
+
+### `fastest`, 9 December: draft vocabulary, verify cutoff and two kernel tiles
+
+[Alssndr0's qwen4-35b-a3b-spark](https://github.com/Alssndr0/qwen4-35b-a3b-spark) runs the same image with 27 patched
+SGLang files. I tried their changes one at a time on my `fastest` setup and kept two:
+
+- **Hot-token draft head.** The drafter scores only 49,152 of the 248,320 tokens (a list built from model replies in
+  coding-agent traces and open-source code), using a copy of those rows of the output head, so each draft step reads
+  about a fifth of the head. The target still verifies against the full vocabulary, so output is unchanged.
+- **Learned verify cutoff (VL3 + VL1).** A tiny fitted predictor estimates, inside the drafter's CUDA graph, how likely
+  each drafted token is to survive. With one request running, the target verifies only the drafts above 0.11 survival
+  (`VL1_TAU`), and skips work it would almost certainly throw away. In one run with it off, 1-user code fell from 262 to 77 tok/s.
+
+Both together: +5% code and +10% prose at 1 user, +2% at 4 users, eval 315/488 (`fast` 307–313). I did not keep their
+QSA gather kernel (no gain here), their ReplaySSM cache-length/deferred-fold change (−8% code at 2 users) or their FP8
+drafter (I keep my MXFP8 one). Their files keep their first-line notices; [`NOTICE`](NOTICE) and
+[`patches/ALSSNDR0-PATCHES.md`](patches/ALSSNDR0-PATCHES.md) have the details.
+
+Then two GB10 kernel tiles, both found by sweeping launch settings against the real weights:
+
+- **Hyperconnection mix** ([`hc_mix.py`](patches/sglang/python/sglang/kernels/ops/gemm/hc_mix.py)): 4 warps,
+  `BLOCK_J=16`, `BLOCK_R=128` instead of 8 / 32 / 64. The kernel streams 8 MiB of weights per call and is
+  bandwidth-bound; the new tile is 3% faster in isolation, about +0.4% at 1 user.
+- **Marlin MoE, verify gate/up at 4 users**
+  ([`moe_wna16_marlin.py`](patches/sglang/python/sglang/kernels/ops/moe/moe_wna16_marlin.py)): when the target
+  verifies 32 rows (4 requests × 8 drafts), the expert gate/up GEMM uses a K128/N128, 256-thread, 1 CTA/SM tile. It won
+  every paired round in isolation (+0.7–1.3% of MoE time); at 1–2 users the stock tile stays, because there it did not.
+  This one is JIT-compiled on first start, which takes **over 5 minutes**; the result is cached in `CACHE_DIR`.
+
+Things I tried on 9 December that lost: SGLang's four `SGLANG_OPT_DFLASH_*` switches (−1%), draft blocks 4 / 6 / 7 /
+10 (−22% / −10% / −4% / −15%) and cutoffs 0.07 / 0.17 (−3% / −4% at 1 user). Block 8 with cutoff 0.11 is the best I found.
+Kernel profile of what is left at 4 users: Marlin MoE ~40%, MXFP8 GEMMs ~15%, everything else small, so the remaining
+gains need kernel work, not flags.
+
+Check that it all loaded: `docker logs qwen4-sglang 2>&1 | grep -E "TUNED_MXFP8|Marlin C4 verify"`.
 
 ### Prefix cache: why agents need it
 
@@ -309,6 +347,8 @@ What I changed after running my coding agent against it for a day:
   [vLLM](https://github.com/vllm-project/vllm) for the alternative launcher.
 - [tonyd2wild/Qwen4-35B-A3B-DGX-Spark](https://github.com/tonyd2wild/Qwen4-35B-A3B-DGX-Spark) for the first GB10 day-0 notes:
   the vLLM flags, the MTP=1 finding and the memory-guard idea.
+- [Alssndr0/qwen4-35b-a3b-spark](https://github.com/Alssndr0/qwen4-35b-a3b-spark) for the hot-token draft vocabulary
+  and the learned verify cutoff (Apache-2.0; see [`NOTICE`](NOTICE)).
 - [sparkDash](https://github.com/MiaAI-Lab/sparkDash) for the benchmark.
 
 Unofficial community recipe, not affiliated with Qwen / Alibaba, RadixArk, SGLang, vLLM or NVIDIA.

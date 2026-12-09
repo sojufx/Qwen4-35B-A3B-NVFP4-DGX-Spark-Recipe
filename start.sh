@@ -8,7 +8,8 @@ MODELS_DIR=${MODELS_DIR:-$HOME/qwen4}
 # PROFILE=lossless (default): RadixArk's checkpoint as published.
 # PROFILE=fast: the BF16 dense projections converted to MXFP8 by scripts/mx8_convert.py --stage B (lossy; see README).
 # PROFILE=fastest (what I run): fast + MXFP8 output head (--stage C) + MXFP8 drafter gate/up (scripts/mx8_draft_convert.py),
-#   with patches/dflash.py mounted and my GB10 kernel-tactic file (tuning/) seeded so the MXFP8 GEMMs use fast tactics.
+#   the SGLang patches in patches/sglang/ (hot-token draft head + learned verify cutoff from Alssndr0, GB10 kernel tiles),
+#   and my GB10 kernel-tactic file (tuning/) seeded so the MXFP8 GEMMs use fast tactics.
 PROFILE=${PROFILE:-lossless}
 DRAFT_DIR_DEFAULT=$MODELS_DIR/Qwen4-35B-A3B-Dflash2
 case $PROFILE in
@@ -92,8 +93,16 @@ if [[ $PROFILE == fastest ]]; then
   # the pinned image that is the path below. Without the seed, the small-batch MXFP8 GEMMs fall back to a default tactic
   # that is slower than BF16. Copied on every start, so a re-tune can never leave a slower file behind.
   TACTICS=/root/.cache/sglang/flashinfer/autotune/0.7.4/sm121/99e8ce65f11a137a/rank_tp0_pp0_dp0.json
-  cmd+=(-v "$SCRIPT_DIR/patches/dflash.py:/sgl-workspace/sglang/python/sglang/srt/models/dflash.py:ro"
-    -v "$SCRIPT_DIR/tuning/flashinfer-autotune-gb10.json:/opt/tactics-seed.json:ro")
+  cmd+=(-v "$SCRIPT_DIR/tuning/flashinfer-autotune-gb10.json:/opt/tactics-seed.json:ro")
+  # Every file under patches/sglang/ replaces (or adds) the file at the same path in the image's SGLang tree:
+  # MXFP8 drafter loading, hot-token draft head and learned verify cutoff (Alssndr0), HC mix tile, Marlin verify tile.
+  while IFS= read -r -d '' f; do
+    cmd+=(-v "$f:/sgl-workspace/sglang/${f#"$SCRIPT_DIR/patches/sglang/"}:ro")
+  done < <(find "$SCRIPT_DIR/patches/sglang" -type f \( -name '*.py' -o -name '*.cuh' \) -print0 | sort -z)
+  # Hot-token list and verify-cutoff predictor (token ids and a few small weight tensors; loaded with weights_only=True).
+  cmd+=(-v "$SCRIPT_DIR/data/hot49152_mix.pt:/opt/qwen-alss/hot.pt:ro" -v "$SCRIPT_DIR/data/vl3_models.pt:/opt/qwen-alss/vl3.pt:ro"
+    -e SGLANG_DFLASH_HOT_TOKENS=/opt/qwen-alss/hot.pt -e SGLANG_CAMPAIGN_VL3_MODEL=/opt/qwen-alss/vl3.pt
+    -e SGLANG_CAMPAIGN_VL1_TAU="${VL1_TAU:-0.11}")
   prestart+=("mkdir -p $(dirname $TACTICS) && cp /opt/tactics-seed.json $TACTICS")
 fi
 if (( ${#prestart[@]} )); then

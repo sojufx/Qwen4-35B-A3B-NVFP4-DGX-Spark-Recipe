@@ -1,3 +1,4 @@
+# Modified by sojufx from SGLang's python/sglang/srt/models/dflash.py (Apache-2.0): MXFP8 drafter gate/up loading and tactic logging, plus the hot-token draft head from github.com/Alssndr0/qwen4-35b-a3b-spark (Apache-2.0).
 # Adapted from the DFlash reference implementation (HF) but implemented with
 # SGLang primitives (RadixAttention + SGLang KV cache). Most drafts borrow the
 # target embedding and LM head; Nemotron 3.5 drafts carry their own embedding.
@@ -5,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextvars import ContextVar
 from functools import cache, partial
 from typing import Iterable, Optional, Tuple
@@ -1942,11 +1944,12 @@ def _trace_mxfp8_tactics():
 
     def traced(custom_op, runners, tuning_config, inputs, **kwargs):
         runner, tactic = choose_one(custom_op, runners, tuning_config, inputs, **kwargs)
-        if custom_op == "mxfp8_gemm" and (_tuned_drafter_gate.get() or inputs[1].shape[1] == 248320):
+        if custom_op == "mxfp8_gemm" and (_tuned_drafter_gate.get() or inputs[1].shape[1] in (248320, 49152)):
             capturing = torch.cuda.is_current_stream_capturing()
             shape = (inputs[0].shape[0], inputs[1].shape[1], inputs[0].shape[1])
             if capturing or shape[0] <= 32:
-                site = "drafter.gate_up" if _tuned_drafter_gate.get() else "target.lm_head"
+                site = ("drafter.gate_up" if _tuned_drafter_gate.get() else
+                        "drafter.hot_head" if shape[1] == 49152 else "target.lm_head")
                 record = (site, shape, type(runner).__name__, repr(tactic), capturing)
                 if record not in seen:
                     seen.add(record)
@@ -1955,6 +1958,40 @@ def _trace_mxfp8_tactics():
 
     traced._dflash_tuned_trace = True
     tuner.choose_one = traced
+
+
+def build_hot_mxfp8_head(target_head, path):
+    method = target_head.quant_method
+    backend = getattr(method, "mxfp8_dense_backend", None)
+    weight = target_head.weight.detach()
+    scales = target_head.weight_scale_inv.detach()
+    vocab = int(target_head.org_vocab_size)
+    if (
+        target_head.tp_size != 1 or vocab != 248320
+        or not getattr(method, "use_mxfp8", False)
+        or not getattr(method, "is_checkpoint_fp8_serialized", False)
+        or backend is None or not backend.is_flashinfer_cutlass()
+        or weight.dtype != torch.float8_e4m3fn or not weight.is_contiguous()
+        or weight.shape[0] < vocab or weight.shape[1] != 2048
+        or scales.dtype != torch.uint8 or scales.shape != (weight.shape[0], 64)
+    ):
+        raise RuntimeError("Hot draft head requires DH's canonical TP1 CUTLASS MXFP8 LM head")
+    hot = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(hot, torch.Tensor) or hot.shape != (49152,) or hot.dtype not in (torch.int32, torch.int64):
+        raise ValueError("Expected exactly 49,152 integer hot token IDs")
+    hot = hot.to(torch.long).sort().values
+    if int(hot[0]) < 0 or int(hot[-1]) >= vocab or torch.any(hot[1:] == hot[:-1]):
+        raise ValueError("Hot token IDs must be unique and within target vocabulary")
+    hot = hot.to(weight.device)
+    head = nn.Module()
+    head.tp_size = 1
+    head.org_vocab_size = hot.numel()
+    head.quant_method = method
+    head.weight = nn.Parameter(weight.view(torch.uint8).index_select(0, hot).view(weight.dtype), requires_grad=False)
+    head.weight_scale_inv = nn.Parameter(scales.index_select(0, hot), requires_grad=False)
+    method.process_weights_after_loading(head)
+    logger.info("DFLASH hot MXFP8 draft head: %d/%d tokens", hot.numel(), vocab)
+    return head, hot
 
 
 class DFlash2DraftModel(DFlashDraftModel):
@@ -1983,6 +2020,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         # The draft has no head of its own; the worker points this at the target's
         # before capture.
         self.lm_head: Optional[nn.Module] = None
+        self.register_buffer("hot_token_ids", None, persistent=False)
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES): under TP the ranks' candidates
         # travel in one all-gather and one kernel merges them and applies the transform.
         # The head's shard count is checked per call: the head is attached later.
@@ -2000,6 +2038,15 @@ class DFlash2DraftModel(DFlashDraftModel):
         if softcap is not None:
             logits.div_(softcap).tanh_().mul_(softcap)
         return logits
+
+    def attach_head(self, target_head):
+        if self.lm_head is not None:
+            return
+        path = os.getenv("SGLANG_DFLASH_HOT_TOKENS")
+        if path:
+            self.lm_head, self.hot_token_ids = build_hot_mxfp8_head(target_head, path)
+        else:
+            self.lm_head = target_head
 
     def compute_candidates(
         self, hidden: torch.Tensor
@@ -2022,6 +2069,8 @@ class DFlash2DraftModel(DFlashDraftModel):
         ids, vals, _ = candidate_topk(
             hidden, self.lm_head, self.candidate_selector.top_k
         )
+        if self.hot_token_ids is not None:
+            ids = self.hot_token_ids[ids]
         return ids, self._transform_unary_logits(vals)
 
 
