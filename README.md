@@ -11,7 +11,8 @@ Three profiles:
 - `fast`: I convert its BF16 dense layers to MXFP8 (+10–16% decode, same scores on my eval).
 - `fastest`: `fast` plus an MXFP8 output head and drafter MLP, with saved GB10 kernel tactics, plus a smaller draft
   vocabulary, a learned verify cutoff and two GB10 kernel tiles (+14–21% code, +15–33% prose over `fast`).
-  This is what I run in production.
+- `lean`: `fastest` with my own checkpoint, [`sojufx/Qwen4-35B-A3B-Lean-NVFP4`](https://huggingface.co/sojufx/Qwen4-35B-A3B-Lean-NVFP4).
+  It thinks ~35% less, is as fast or faster, and scores the same on my eval. This is what I run in production since 12 December 2026.
 
 On my Spark it decodes faster than my tuned [Qwen3.8 Flash-Next TensorFold setup](https://github.com/sojufx/sojufx-Qwen3.8-Flash-Next)
 (153 / 403 tok/s) and about 3x faster than the same checkpoint on vLLM with MTP.
@@ -30,6 +31,34 @@ server; `fast` and `lossless`: 5 December 2026.
 | 4 | **684.7 tok/s** (680.9–700.8) | **246.8 tok/s** (242.6–248.9) | 577.5 (576.7–580.4) | 214.1 (208.0–227.6) | 523.3 (519.3–527.5) | 194.6 (192.8–197.1) |
 
 Code drafts very well with DFlash2 (8-token blocks), so it runs fastest; prose is the harder case.
+
+### `lean` profile: my checkpoint with shorter thinking
+
+I studied [UkisAI's Swift fine-tune](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) against the base model tensor by
+tensor. Its thinking-length changes that matter for agents sit in the attention layers, so I built my own checkpoint: the
+130 attention tensors that differ, converted to MXFP8 and merged into my `fastest` build, with RadixArk's NVFP4 experts
+unchanged. It is published as [`sojufx/Qwen4-35B-A3B-Lean-NVFP4`](https://huggingface.co/sojufx/Qwen4-35B-A3B-Lean-NVFP4)
+(Apache-2.0, credits in its card). Same Spark, same server, only the checkpoint swapped, 12–13 December 2026:
+
+| | `fastest` | `lean` |
+| --- | ---: | ---: |
+| Code tok/s, 1 / 2 / 4 | 249.5 / 426.4 / 658.0 | **256.9 / 444.2 / 659.6** |
+| Prose tok/s, 1 / 2 / 4 | 115.0 / 168.0 / 234.7 | 114.9 / **169.0 / 253.6** |
+| Mean thinking tokens, 10 reasoning problems (10/10 correct for both) | 294 | **192** (−35%) |
+| Graded eval ([`scripts/quality_eval.py`](scripts/quality_eval.py), 488 prompts) | 313 | 314 |
+
+On the eval, arithmetic with thinking went from 57/60 to 59/60; code (48/48), tool calls (60/60) and arithmetic without
+thinking (128/300) were unchanged. The one long-prompt miss (19/20) was the right code wrapped in bold.
+
+```bash
+LEAN=1 ./scripts/download.sh   # the usual downloads plus the ~42 GB Lean checkpoint (already converted)
+docker run --rm --user "$(id -u):$(id -g)" -v ~/qwen4:/models -v "$PWD/scripts:/scripts:ro" --entrypoint python3 \
+  lmsysorg/sglang@sha256:ee7b5f2e97a68a122f172f26bbb6bc76f7f3e505999f302059364fd4d44eefaf /scripts/mx8_draft_convert.py \
+  --source /models/Qwen4-35B-A3B-Dflash2 --output /models/Qwen4-35B-A3B-Dflash2-MXFP8-gateup
+docker rm -f qwen4-sglang; PROFILE=lean ./start.sh
+```
+
+You don't need the `fast` or `fastest` target checkpoints for `lean`. My Hugging Face card has the details.
 
 ### Compared on the same Spark, same benchmark
 
@@ -266,7 +295,7 @@ Ready when `curl -s http://127.0.0.1:8000/v1/models` answers. Then check everyth
 python3 scripts/canary.py      # thinking on/off, tool call, image, ~66K-token prompt
 ```
 
-Settings are env vars: `PROFILE` (`lossless`, `fast` or `fastest`), `HOST`, `PORT`, `SERVED_NAME`, `CONTEXT_LENGTH`, `MAX_RUNNING`, `MEM_FRACTION`, `DRAFT_BLOCK`,
+Settings are env vars: `PROFILE` (`lossless`, `fast`, `fastest` or `lean`), `HOST`, `PORT`, `SERVED_NAME`, `CONTEXT_LENGTH`, `MAX_RUNNING`, `MEM_FRACTION`, `DRAFT_BLOCK`,
 `MAMBA_TRACK`, `CACHE_LEVEL`, `SLEEP_ON_IDLE`, `STRICT_THINKING`, `IMAGE_FIX`, `MODELS_DIR`, `IMAGE`, `RESTART_POLICY`. `DRY_RUN=1 ./start.sh` prints the full docker command. I run it on port 8001 behind
 my own small OpenAI-compatible proxy that holds the API key. The server itself has **no API key**, so keep `HOST` on
 localhost, a LAN or a VPN you trust.
@@ -283,7 +312,9 @@ Thinking is on by default. Turn it off per request with `"chat_template_kwargs":
 Qwen4's template supports `reasoning_effort` `xhigh`, `high`, `low` and `off`; this SGLang build maps `medium` to `high`, so
 clients that send `medium` still work. Model-card sampling: thinking `temperature 1.0, top_p 0.95, top_k 20`.
 
-**Thinking budget.** `start.sh` adds `--enable-strict-thinking` (`STRICT_THINKING=1`, the default). Then a per-request cap
+**Thinking budget.** For agents I now use 16,384, not 8,192: on one long agent task, 8K cut planning short (27 tool calls,
+and one broken tool call when the budget ran out mid-call) and 16K finished in 14 calls.
+ `start.sh` adds `--enable-strict-thinking` (`STRICT_THINKING=1`, the default). Then a per-request cap
 works: `"custom_params": {"thinking_budget": 8192}`. When the budget runs out, the server closes the thinking block and the
 model answers. Without the flag this SGLang build ignores the budget: a request with a 1,024-token budget on a
 "list every prime below 1500" prompt thought for 9,919 tokens; with it, 1,025. Requests without a budget are not capped,
@@ -313,8 +344,18 @@ What I changed after running my coding agent against it for a day:
 
   "Looped" counts both hitting the 30-step cap and 4+ identical calls in a row. Greedy decoding gets stuck repeating the
   exact same call; at 0.7 the model still retries, but varies what it tries. Thinking on with a budget was best, and also
-  faster per task (32 s vs 53 s) because no turn could think for minutes. My proxy fills in thinking-off
-  `temperature 0.7, top_p 0.8, top_k 20` and an 8,192-token thinking budget when a client sends none.
+  faster per task (32 s vs 53 s) because no turn could think for minutes. My proxy now turns thinking on
+  when a client doesn't say, fills in `temperature 0.6, top_p 0.95, top_k 20` (thinking) or `0.7, 0.8, 20` (thinking off),
+  raises temperature 0 to 0.3, sets a 16,384-token thinking budget (raising smaller ones), adds `presence_penalty 1.0` except on
+  tool-call and structured-output requests (cost: ~3.5% decode; it helped my small code test, 4/6 vs 2/6), and stops a
+  stream when the same 200 characters repeat 5 times.
+- **Send `reasoning_content` back in agent loops.** Qwen4's chat template renders every earlier assistant turn with its
+  thinking, and an empty `<think></think>` when `reasoning_content` is missing. Many OpenAI-compatible clients drop it.
+  The model then copies the empty pattern and stops thinking after a few steps: on a 41-check agent exam a plain client
+  scored 32/41, with thinking down to 1 token from step 7. My proxy now remembers each reply's reasoning (keyed by tool-call
+  id and content) and puts it back when a client leaves it out: 41/41, with thinking on every step.
+- **Retry once on HTTP 500.** When the model writes a malformed tool call, this SGLang build returns 500 ("Malformed Qwen4
+  tool call"). Retrying the same request almost always succeeds; my proxy retries non-streaming requests once.
 - **Add a step or repeat limit in the client.** On a task that cannot succeed (the test that needs a server that is not
   there), the model never gives up by itself.
 
@@ -349,6 +390,8 @@ What I changed after running my coding agent against it for a day:
   the vLLM flags, the MTP=1 finding and the memory-guard idea.
 - [Alssndr0/qwen4-35b-a3b-spark](https://github.com/Alssndr0/qwen4-35b-a3b-spark) for the hot-token draft vocabulary
   and the learned verify cutoff (Apache-2.0; see [`NOTICE`](NOTICE)).
+- [UkisAI Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) (Apache-2.0) for the fine-tuned
+  attention weights in my Lean checkpoint.
 - [sparkDash](https://github.com/MiaAI-Lab/sparkDash) for the benchmark.
 
 Unofficial community recipe, not affiliated with Qwen / Alibaba, RadixArk, SGLang, vLLM or NVIDIA.

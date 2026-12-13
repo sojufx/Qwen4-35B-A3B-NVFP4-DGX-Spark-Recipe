@@ -12,5 +12,9 @@ if ! command -v hf >/dev/null; then
 fi
 hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir "$MODELS_DIR/Qwen4-35B-A3B-NVFP4"
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir "$MODELS_DIR/Qwen4-35B-A3B-Dflash2"
+# LEAN=1: also my Lean checkpoint (~42 GB) for PROFILE=lean.
+if [[ ${LEAN:-0} == 1 ]]; then
+  hf download sojufx/Qwen4-35B-A3B-Lean-NVFP4 --local-dir "$MODELS_DIR/Qwen4-35B-A3B-Lean-NVFP4"
+fi
 docker pull --platform linux/arm64 "$IMAGE"
 echo "Done. Next: ./start.sh"

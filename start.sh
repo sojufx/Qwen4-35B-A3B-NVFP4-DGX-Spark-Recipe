@@ -10,15 +10,18 @@ MODELS_DIR=${MODELS_DIR:-$HOME/qwen4}
 # PROFILE=fastest (what I run): fast + MXFP8 output head (--stage C) + MXFP8 drafter gate/up (scripts/mx8_draft_convert.py),
 #   the SGLang patches in patches/sglang/ (hot-token draft head + learned verify cutoff from Alssndr0, GB10 kernel tiles),
 #   and my GB10 kernel-tactic file (tuning/) seeded so the MXFP8 GEMMs use fast tactics.
+# PROFILE=lean (what I run now): fastest with my sojufx/Qwen4-35B-A3B-Lean-NVFP4 checkpoint (~35% shorter thinking).
+#   Download it with LEAN=1 ./scripts/download.sh; it already contains the MXFP8 dense layers and output head.
 PROFILE=${PROFILE:-lossless}
 DRAFT_DIR_DEFAULT=$MODELS_DIR/Qwen4-35B-A3B-Dflash2
 case $PROFILE in
   lossless) TARGET_DIR=${TARGET_DIR:-$MODELS_DIR/Qwen4-35B-A3B-NVFP4} ;;
   fast) TARGET_DIR=${TARGET_DIR:-$MODELS_DIR/Qwen4-35B-A3B-NVFP4-MXFP8} ;;
-  fastest)
-    TARGET_DIR=${TARGET_DIR:-$MODELS_DIR/Qwen4-35B-A3B-NVFP4-MXFP8-head}
+  fastest|lean)
+    if [[ $PROFILE == lean ]]; then TARGET_DIR=${TARGET_DIR:-$MODELS_DIR/Qwen4-35B-A3B-Lean-NVFP4}
+    else TARGET_DIR=${TARGET_DIR:-$MODELS_DIR/Qwen4-35B-A3B-NVFP4-MXFP8-head}; fi
     DRAFT_DIR_DEFAULT=$MODELS_DIR/Qwen4-35B-A3B-Dflash2-MXFP8-gateup ;;
-  *) echo "PROFILE must be lossless, fast or fastest" >&2; exit 2 ;;
+  *) echo "PROFILE must be lossless, fast, fastest or lean" >&2; exit 2 ;;
 esac
 DRAFT_DIR=${DRAFT_DIR:-$DRAFT_DIR_DEFAULT}
 # lmsysorg/sglang Qwen4 day-0 image, linux/arm64, pinned by digest (SGLang 0.5.24.dev1+gcd1dc28).
@@ -88,7 +91,7 @@ if [[ $IMAGE_FIX == 1 ]]; then
   cmd+=(-v "$SCRIPT_DIR/scripts/sglang_image_fix.py:/opt/sglang_image_fix.py:ro")
   prestart+=('python3 /opt/sglang_image_fix.py')
 fi
-if [[ $PROFILE == fastest ]]; then
+if [[ $PROFILE == fastest || $PROFILE == lean ]]; then
   # SGLang keys its FlashInfer tactic file by model path, quantization and parallel layout; with this script's flags on
   # the pinned image that is the path below. Without the seed, the small-batch MXFP8 GEMMs fall back to a default tactic
   # that is slower than BF16. Copied on every start, so a re-tune can never leave a slower file behind.
