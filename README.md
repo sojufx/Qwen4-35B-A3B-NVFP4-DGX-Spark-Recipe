@@ -12,7 +12,7 @@ Three profiles:
 - `fastest`: `fast` plus an MXFP8 output head and drafter MLP, with saved GB10 kernel tactics, plus a smaller draft
   vocabulary, a learned verify cutoff and two GB10 kernel tiles (+14–21% code, +15–33% prose over `fast`).
 - `lean`: `fastest` with my own checkpoint, [`sojufx/Qwen4-35B-A3B-Lean-NVFP4`](https://huggingface.co/sojufx/Qwen4-35B-A3B-Lean-NVFP4).
-  It thinks ~35% less, is as fast or faster, and scores the same on my eval. This is what I run in production since 12 December 2026.
+  It thinks ~42% less, is as fast or faster, and scores the same on my eval. This is what I run in production (v2 since 13 December 2026).
 
 On my Spark it decodes faster than my tuned [Qwen3.8 Flash-Next TensorFold setup](https://github.com/sojufx/sojufx-Qwen3.8-Flash-Next)
 (153 / 403 tok/s) and about 3x faster than the same checkpoint on vLLM with MTP.
@@ -35,20 +35,25 @@ Code drafts very well with DFlash2 (8-token blocks), so it runs fastest; prose i
 ### `lean` profile: my checkpoint with shorter thinking
 
 I studied [UkisAI's Swift fine-tune](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) against the base model tensor by
-tensor. Its thinking-length changes that matter for agents sit in the attention layers, so I built my own checkpoint: the
-130 attention tensors that differ, converted to MXFP8 and merged into my `fastest` build, with RadixArk's NVFP4 experts
-unchanged. It is published as [`sojufx/Qwen4-35B-A3B-Lean-NVFP4`](https://huggingface.co/sojufx/Qwen4-35B-A3B-Lean-NVFP4)
-(Apache-2.0, credits in its card). Same Spark, same server, only the checkpoint swapped, 12–13 December 2026:
+tensor. In the released checkpoint only 130 attention tensors differ from the base (the experts are byte-identical), so I
+built my own checkpoint from those: v1 merged them as-is, converted to MXFP8, into my `fastest` build, with RadixArk's
+NVFP4 experts unchanged. For v2 I push the change further: `base + 1.15 × (Swift − base)` for each of the 130 tensors,
+computed in FP32 and quantized once (1.30× went shorter still but started getting reasoning problems wrong). It is published as [`sojufx/Qwen4-35B-A3B-Lean-NVFP4`](https://huggingface.co/sojufx/Qwen4-35B-A3B-Lean-NVFP4)
+(Apache-2.0, credits in its card; v1 is the `v1` tag). Same Spark, same server, only the checkpoint swapped, 12–13
+December 2026:
 
-| | `fastest` | `lean` |
-| --- | ---: | ---: |
-| Code tok/s, 1 / 2 / 4 | 249.5 / 426.4 / 658.0 | **256.9 / 444.2 / 659.6** |
-| Prose tok/s, 1 / 2 / 4 | 115.0 / 168.0 / 234.7 | 114.9 / **169.0 / 253.6** |
-| Mean thinking tokens, 10 reasoning problems (10/10 correct for both) | 294 | **192** (−35%) |
-| Graded eval ([`scripts/quality_eval.py`](scripts/quality_eval.py), 488 prompts) | 313 | 314 |
+| | `fastest` | `lean` v1 | `lean` v2 |
+| --- | ---: | ---: | ---: |
+| Code tok/s, 1 / 2 / 4 | 249.5 / 426.4 / 658.0 | 256.8 / 428.1 / 668.2 | **259.1 / 431.5 / 709.4** |
+| Prose tok/s, 1 / 2 / 4 | 115.0 / 168.0 / 234.7 | 117.9 / 171.6 / 247.3 | **121.8** / 169.7 / 246.5 |
+| Mean thinking tokens, 10 reasoning problems | 294 (10/10) | 192 (10/10) | **~171** (9–10/10) |
+| Graded eval ([`scripts/quality_eval.py`](scripts/quality_eval.py), 488 prompts) | 313 | 314 | 313 |
 
-On the eval, arithmetic with thinking went from 57/60 to 59/60; code (48/48), tool calls (60/60) and arithmetic without
-thinking (128/300) were unchanged. The one long-prompt miss (19/20) was the right code wrapped in bold.
+v1 and v2 speeds are from the same session on a warm server (mean of 2 runs); `fastest` vs v1 is an earlier session. On
+the eval, code (48/48) and tool calls (60/60) were perfect for all three; arithmetic with thinking was 57, 59 and 59/60.
+The one long-prompt miss (19/20) was the right code wrapped in bold. Scores for one model vary 305–318 across runs, so
+the totals are equal within noise. Benchmark a freshly started server only after warming it up: my first v2 bench right
+after a restart showed a false −8.5% on 4-stream prose.
 
 ```bash
 LEAN=1 ./scripts/download.sh   # the usual downloads plus the ~42 GB Lean checkpoint (already converted)
@@ -391,7 +396,7 @@ What I changed after running my coding agent against it for a day:
 - [Alssndr0/qwen4-35b-a3b-spark](https://github.com/Alssndr0/qwen4-35b-a3b-spark) for the hot-token draft vocabulary
   and the learned verify cutoff (Apache-2.0; see [`NOTICE`](NOTICE)).
 - [UkisAI Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) (Apache-2.0) for the fine-tuned
-  attention weights in my Lean checkpoint.
+  attention weights my Lean checkpoint's attention is derived from.
 - [sparkDash](https://github.com/MiaAI-Lab/sparkDash) for the benchmark.
 
 Unofficial community recipe, not affiliated with Qwen / Alibaba, RadixArk, SGLang, vLLM or NVIDIA.
