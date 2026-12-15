@@ -12,7 +12,8 @@ Three profiles:
 - `fastest`: `fast` plus an MXFP8 output head and drafter MLP, with saved GB10 kernel tactics, plus a smaller draft
   vocabulary, a learned verify cutoff and two GB10 kernel tiles (+14–21% code, +15–33% prose over `fast`).
 - `lean`: `fastest` with my own checkpoint, [`sojufx/Qwen4-35B-A3B-Lean-NVFP4`](https://huggingface.co/sojufx/Qwen4-35B-A3B-Lean-NVFP4).
-  It thinks ~42% less, is as fast or faster, and scores the same on my eval. This is what I run in production (v2 since 13 December 2026).
+  It thinks about half as much (~49% less), with the same code and multi-user speed and the best score on my eval. This is
+  what I run in production (v3 since 15 December 2026: NVIDIA's official NVFP4 experts).
 
 On my Spark it decodes faster than my tuned [Qwen3.8 Flash-Next TensorFold setup](https://github.com/sojufx/sojufx-Qwen3.8-Flash-Next)
 (153 / 403 tok/s) and about 3x faster than the same checkpoint on vLLM with MTP.
@@ -38,22 +39,33 @@ I studied [UkisAI's Swift fine-tune](https://huggingface.co/ukisai/Swift-Qwen4-3
 tensor. In the released checkpoint only 130 attention tensors differ from the base (the experts are byte-identical), so I
 built my own checkpoint from those: v1 merged them as-is, converted to MXFP8, into my `fastest` build, with RadixArk's
 NVFP4 experts unchanged. For v2 I push the change further: `base + 1.15 × (Swift − base)` for each of the 130 tensors,
-computed in FP32 and quantized once (1.30× went shorter still but started getting reasoning problems wrong). It is published as [`sojufx/Qwen4-35B-A3B-Lean-NVFP4`](https://huggingface.co/sojufx/Qwen4-35B-A3B-Lean-NVFP4)
-(Apache-2.0, credits in its card; v1 is the `v1` tag). Same Spark, same server, only the checkpoint swapped, 12–13
-December 2026:
+computed in FP32 and quantized once (1.30× went shorter still but started getting reasoning problems wrong). For v3 I
+compared NVIDIA's new [`nvidia/Qwen4-35B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-NVFP4) with RadixArk's checkpoint
+tensor by tensor: same layout, and everything outside the routed experts is byte-identical. NVIDIA's 4-bit experts are
+closer to BF16 (8.14% vs 8.59% mean relative error on the experts I sampled, better on every one), so v3 is v2 with all
+routed experts replaced by NVIDIA's. It is published as [`sojufx/Qwen4-35B-A3B-Lean-NVFP4`](https://huggingface.co/sojufx/Qwen4-35B-A3B-Lean-NVFP4)
+(Apache-2.0, credits in its card; earlier builds are the `v1` and `v2` tags). Same Spark, same server, only the checkpoint
+swapped, 12–15 December 2026:
 
-| | `fastest` | `lean` v1 | `lean` v2 |
-| --- | ---: | ---: | ---: |
-| Code tok/s, 1 / 2 / 4 | 249.5 / 426.4 / 658.0 | 256.8 / 428.1 / 668.2 | **259.1 / 431.5 / 709.4** |
-| Prose tok/s, 1 / 2 / 4 | 115.0 / 168.0 / 234.7 | 117.9 / 171.6 / 247.3 | **121.8** / 169.7 / 246.5 |
-| Mean thinking tokens, 10 reasoning problems | 294 (10/10) | 192 (10/10) | **~171** (9–10/10) |
-| Graded eval ([`scripts/quality_eval.py`](scripts/quality_eval.py), 488 prompts) | 313 | 314 | 313 |
+| | `fastest` | `lean` v1 | `lean` v2 | `lean` v3 |
+| --- | ---: | ---: | ---: | ---: |
+| Code tok/s, 1 / 2 / 4 | 249.5 / 426.4 / 658.0 | 256.8 / 428.1 / 668.2 | 259.1 / 431.5 / 709.4 | 259.5 / 445.8 / 694.6 |
+| Prose tok/s, 1 / 2 / 4 | 115.0 / 168.0 / 234.7 | 117.9 / 171.6 / 247.3 | 121.8 / 169.7 / 246.5 | 112.0 / 175.6 / 245.5 |
+| Mean thinking tokens, 10 reasoning problems | 294 (10/10) | 192 (10/10) | ~171 (29/30) | **~150** (29/30) |
+| Graded eval ([`scripts/quality_eval.py`](scripts/quality_eval.py), 488 prompts) | 313 | 314 | 313 | **315** |
 
-v1 and v2 speeds are from the same session on a warm server (mean of 2 runs); `fastest` vs v1 is an earlier session. On
-the eval, code (48/48) and tool calls (60/60) were perfect for all three; arithmetic with thinking was 57, 59 and 59/60.
-The one long-prompt miss (19/20) was the right code wrapped in bold. Scores for one model vary 305–318 across runs, so
-the totals are equal within noise. Benchmark a freshly started server only after warming it up: my first v2 bench right
-after a restart showed a false −8.5% on 4-stream prose.
+v1 and v2 speeds are from the same session on a warm server (mean of 2 runs); `fastest` vs v1 and v2 vs v3 are separate
+sessions. v3's single-user prose was 111–113 in every run, but v2 also measured 109 on the same day as the v3 runs, so the
+real gap is between zero and about 8%; code and multi-user speed are the same within noise. On the eval, code (48/48) and
+tool calls (60/60) were perfect for all four; arithmetic with thinking was 57, 59, 59 and 59/60. The long-prompt misses
+(19/20 for v1 and v2) were the right code wrapped in bold. Scores for one model vary 305–318 across runs, so the totals are
+equal within noise. For v2 and v3 I checked the reasoning answers by hand, because my grader also rejects a correct integer
+followed by a line of working. Benchmark a freshly started server only after warming it up: my first v2 bench right after a
+restart showed a false −8.5% on 4-stream prose.
+
+I also tried other DFlash2 drafters with v3 (incoai's, dymoo's, san-digital's). RadixArk's is still the best overall:
+dymoo's at block 16 was ~40% faster on single-user code but much slower on prose, and at block 8 it lowered my eval by 4–6
+points.
 
 ```bash
 LEAN=1 ./scripts/download.sh   # the usual downloads plus the ~42 GB Lean checkpoint (already converted)
@@ -397,6 +409,8 @@ What I changed after running my coding agent against it for a day:
   and the learned verify cutoff (Apache-2.0; see [`NOTICE`](NOTICE)).
 - [UkisAI Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) (Apache-2.0) for the fine-tuned
   attention weights my Lean checkpoint's attention is derived from.
+- [NVIDIA nvidia/Qwen4-35B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-NVFP4) (Apache-2.0) for the NVFP4 routed
+  experts in my Lean v3 checkpoint.
 - [sparkDash](https://github.com/MiaAI-Lab/sparkDash) for the benchmark.
 
 Unofficial community recipe, not affiliated with Qwen / Alibaba, RadixArk, SGLang, vLLM or NVIDIA.

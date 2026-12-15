@@ -10,7 +10,7 @@ MODELS_DIR=${MODELS_DIR:-$HOME/qwen4}
 # PROFILE=fastest (what I run): fast + MXFP8 output head (--stage C) + MXFP8 drafter gate/up (scripts/mx8_draft_convert.py),
 #   the SGLang patches in patches/sglang/ (hot-token draft head + learned verify cutoff from Alssndr0, GB10 kernel tiles),
 #   and my GB10 kernel-tactic file (tuning/) seeded so the MXFP8 GEMMs use fast tactics.
-# PROFILE=lean (what I run now): fastest with my sojufx/Qwen4-35B-A3B-Lean-NVFP4 checkpoint (~35% shorter thinking).
+# PROFILE=lean (what I run now): fastest with my sojufx/Qwen4-35B-A3B-Lean-NVFP4 checkpoint (about half the thinking; v3 uses NVIDIA's NVFP4 experts).
 #   Download it with LEAN=1 ./scripts/download.sh; it already contains the MXFP8 dense layers and output head.
 PROFILE=${PROFILE:-lossless}
 DRAFT_DIR_DEFAULT=$MODELS_DIR/Qwen4-35B-A3B-Dflash2
